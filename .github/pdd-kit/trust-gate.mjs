@@ -33303,6 +33303,7 @@ function functionOf(form, spanText) {
         path, span: { file: declared.file, line: declared.line, column: declared.column }, owningModule: pathText(fields.get("owning_module")) ?? "", mode: atomText(fields.get("mode")) ?? "", itemKind: printNode(fields.get("item_kind")),
         proxy: proxy !== undefined && !isAtom(proxy, "None") ? printNode(proxy) : undefined, attributes, assumptions, resolutions, undeclaredCalls, kind: fields.get("kind"),
         dropOf: attributes.get("is_drop") === "true" ? mutablyBorrowed(fields.get("params")) : undefined,
+        body: fields.has("body") && !isAtom(fields.get("body"), "None"),
     };
 }
 /** The span and the `(> …)` form of an expression, `(@@ "span" (> …) type)`, or undefined for any other node. */
@@ -33366,7 +33367,7 @@ function checkPaths(form) {
  * writes last.
  */
 function readVirLog(text) {
-    const log = { functions: [], datatypes: [], externalFns: [], externalTypes: [], traitImpls: new Map(), traits: new Set() };
+    const log = { functions: [], datatypes: [], externalFns: [], externalTypes: [], traitImpls: new Map(), implForms: [], traits: new Set() };
     let last = undefined;
     eachVirForm(text, form => {
         last = form;
@@ -33415,6 +33416,7 @@ function readVirLog(text) {
             if (impl === undefined || trait === undefined)
                 throw new VirLogError("a trait_impl form names no impl or no trait");
             log.traitImpls.set(impl, trait);
+            log.implForms.push([impl, trait]);
         }
         else if (!["group_id", "module_id", "arch_word_bits"].some(kind => isAtom(head, kind))) {
             // `vir::printer::write_krate` writes these forms and no other; a damaged or unknown one isn't skipped.
@@ -33437,7 +33439,7 @@ function readVirLog(text) {
 function readImplNames(text, log) {
     const impls = new Map();
     const lines = text.split("\n").filter(line => line.trim());
-    const paths = [...log.traitImpls];
+    const paths = log.implForms;
     if (lines.length !== paths.length)
         throw new VirLogError(`the impl names list ${lines.length} impl(s), and the VIR log ${paths.length}`);
     for (const [index, line] of lines.entries()) {
@@ -33466,7 +33468,9 @@ function readImplNames(text, log) {
             }
         }
         const where = parseSpan(span.trim());
-        impls.set(path, { trait: rustName(trait.trim()), self: rustName(types.slice(0, end).trim()), file: where.file, line: where.line, column: where.column, macro: where.macro });
+        const before = impls.get(path);
+        const others = before === undefined ? [] : [...before.others ?? [], { file: before.file, line: before.line, column: before.column }];
+        impls.set(path, { trait: rustName(trait.trim()), self: rustName(types.slice(0, end).trim()), file: where.file, line: where.line, column: where.column, macro: where.macro, ...others.length ? { others } : {} });
     }
     return impls;
 }
@@ -34918,9 +34922,9 @@ return { isNameChar, isNameStart, isSpaceUnit, countIn, matchedInOrder, compiled
 
 // impl-heads.ts
 const module_backends_verus_impl_heads = (() => {
-const { maskRust } = module_backends_verus_rusttext;
+const { bracketsAfter, closesGeneric, implParts, maskRust } = module_backends_verus_rusttext;
 const { isToolchainCrate } = module_backends_verus_trust_list_rules;
-const { rustName } = module_backends_verus_vir;
+const { readVirPath, rustName } = module_backends_verus_vir;
 /**
  * What each trait impl of a crate really names, read from rustc's own name resolution: the crate's HIR as
  * `-Zunpretty=hir-tree` prints it, where each path stands beside the item it resolved to. Code can give a trait or a type
@@ -35003,11 +35007,12 @@ function itemOf(text) {
     };
     within(node);
     const impl = node.includes(`\n${" ".repeat(16)}kind: Impl(\n`);
+    const module = index === "0" || node.includes(`\n${" ".repeat(16)}kind: Mod(\n`);
     if (!impl && !node.includes(`\n${" ".repeat(16)}kind: TyAlias(\n`))
-        return { index: Number(index), holds, impl, bodies: new Map() };
+        return { index: Number(index), holds, module, impl, bodies: new Map() };
     // Copies, so that the little kept of a tree doesn't hold all of it in memory.
     const kept = (part) => Buffer.from(part).toString();
-    return { index: Number(index), holds, impl, node: kept(node), bodies: impl ? new Map([...bodies].map(([number, body]) => [number, kept(body)])) : new Map() };
+    return { index: Number(index), holds, module, impl, node: kept(node), bodies: new Map([...bodies].map(([number, body]) => [number, kept(body)])) };
 }
 /** Whether the type a path at `lines[path.at]` is projected from, `<X as Trait>::Item`, names one of the impl's own parameters. */
 function projectedFromParameter(lines, path) {
@@ -35043,6 +35048,14 @@ async function readImplHeads(tree) {
     }
     if (rest !== "")
         return undefined;
+    // The items written directly in a module: any other is in a body.
+    const inModules = new Set();
+    for (const queue = [0]; queue.length > 0;)
+        for (const held of items.get(queue.pop())?.holds ?? []) {
+            if (!inModules.has(held) && items.get(held)?.module)
+                queue.push(held);
+            inModules.add(held);
+        }
     /** The type `path` names through the crate's aliases, or why it can't be told. */
     const follow = (path) => {
         if (path.kind !== "TyAlias" || isToolchainCrate(path.means.split("::")[0]))
@@ -35057,6 +35070,19 @@ async function readImplHeads(tree) {
             return { why: `it names the type alias ${path.means}, which is more than another name of one type: write the type itself` };
         }
         return follow(named[0]);
+    };
+    /** The type an alias of the crate without parameters stands for. */
+    const aliased = (local) => {
+        const { node, bodies = new Map() } = items.get(local) ?? {};
+        const lines = node?.split("\n") ?? [];
+        const start = lines.indexOf(`${" ".repeat(20)}Ty {`);
+        return start < 0 || !lines.includes(`${" ".repeat(24)}params: [],`) ? { unread: true } : treeType(lines, start, bodies, path => {
+            if (path.kind === "TyAlias" && path.local !== undefined && !path.hasArguments)
+                return aliased(path.local);
+            if (!["Struct", "Enum", "Union", "PrimTy"].includes(path.kind) || undistinguished.test(path.means))
+                return { unread: true };
+            return { name: path.means, args: [], ...path.local === undefined || inModules.has(path.local) ? {} : { vague: true } };
+        });
     };
     const heads = [];
     const read = new Set();
@@ -35092,8 +35118,12 @@ async function readImplHeads(tree) {
                     head.unpinned ??= followed.why;
                 const means = "why" in followed ? path.means : followed.means;
                 const [written, full] = projected ? [path.written, means].map(name => name.split("::").slice(0, -1).join("::")) : [path.written, means];
-                if (!head.paths.some(other => other.written === written && other.means === full))
-                    head.paths.push({ written, means: full });
+                const exact = !projected && !("why" in followed) && ["Trait", "Struct", "Enum", "Union", "PrimTy"].includes(followed.kind);
+                const vague = !("why" in followed) && followed.local !== undefined && !inModules.has(followed.local);
+                if (!head.paths.some(other => other.written === written && other.means === full && other.exact === exact && (other.vague === true) === vague)) {
+                    const type = "why" in followed && path.local !== undefined && !path.hasArguments ? aliased(path.local) : undefined;
+                    head.paths.push({ written, means: full, exact, ...vague ? { vague } : {}, ...type === undefined ? {} : { type } });
+                }
             }
         }
         const trait = pathsOf(node.slice(of + 1, self).split("\n"))[0];
@@ -35123,6 +35153,334 @@ async function readImplHeads(tree) {
     // Every item is one some other holds: an impl the walk didn't reach would be one the account doesn't see.
     return unread || [...items.values()].some(item => item.impl && !read.has(item.index)) ? undefined : heads;
 }
+const unread = { unread: true };
+const primitives = new Set(["bool", "char", "str", "f16", "f32", "f64", "f128", ...["8", "16", "32", "64", "128", "size"].flatMap(size => [`i${size}`, `u${size}`])]);
+/** Whether a trailing argument is the allocator the standard library's own types take when the code writes none. */
+const defaultAllocator = (type) => "name" in type && type.name === "alloc::alloc::Global";
+/**
+ * The type the `Ty {` at `lines[start]` of a tree is, with `bodies` those of its item, by number: a type by name, which
+ * `named` tells from its path, its arguments left out, or a reference, slice, array or tuple of such. Any other isn't read.
+ */
+function treeType(lines, start, bodies, named) {
+    const indent = indentOf(lines[start]);
+    let end = start + 1;
+    while (end < lines.length && indentOf(lines[end]) > indent)
+        end++;
+    /** The lines of the type `depth` further in than it, and what stands there. */
+    const at = (depth) => Array.from({ length: end - start }, (_, index) => start + index).filter(index => indentOf(lines[index]) === indent + depth).map(index => ({ index, text: lines[index].trimStart() }));
+    const typeAt = ({ index }) => treeType(lines, index, bodies, named);
+    const kind = /^kind: (\w+)\($/.exec(at(4).find(({ text }) => text.startsWith("kind: "))?.text ?? "")?.[1];
+    const inside = at(8);
+    if (kind === "Slice" && inside[0]?.text === "Ty {")
+        return { name: "[]", args: [typeAt(inside[0])] };
+    if (kind === "Array" && inside[0]?.text === "Ty {")
+        return { name: "[;]", args: [typeAt(inside[0]), treeConst(lines.slice(inside[0].index, end), bodies)] };
+    if (kind === "Tup")
+        return { name: "()", args: at(12).filter(({ text }) => text === "Ty {").map(typeAt) };
+    if (kind === "Ref") {
+        const [type, mutable] = [at(12).find(({ text }) => text === "ty: Ty {"), at(12).find(({ text }) => text.startsWith("mutbl: "))?.text];
+        return type === undefined || mutable === undefined ? unread : { name: mutable === "mutbl: Mut," ? "&mut" : "&", args: [typeAt(type)] };
+    }
+    // `Resolved(None, Path { … })`: with a type in place of the `None`, it is a projection.
+    if (kind !== "Path" || inside[0]?.text !== "Resolved(" || at(12)[0]?.text !== "None,")
+        return unread;
+    const path = pathsOf(lines.slice(start, end))[0];
+    const type = path === undefined ? unread : named(path);
+    if (path === undefined || !path.hasArguments || !("name" in type))
+        return type;
+    // A segment's arguments, `args: Some(GenericArgs { args: [ … ] })`: only the last segment of a type's path has any.
+    const lists = at(32).filter(({ text }) => text.startsWith("args: ["));
+    if (lists.length !== 1 || at(32).some(({ text }) => /^(?:constraints: \[$|parenthesized: (?!No,))/.test(text)))
+        return unread;
+    const args = at(36).filter(({ index }) => index > lists[0].index);
+    return { ...type, args: args.flatMap(({ index, text }) => {
+            if (text === "Lifetime(" || !text.endsWith("("))
+                return [];
+            if (text === "Type(" && lines[index + 1].trimStart() === "Ty {")
+                return [typeAt({ index: index + 1 })];
+            let last = index + 1;
+            while (indentOf(lines[last]) > indent + 36)
+                last++;
+            return [text === "Const(" ? treeConst(lines.slice(index, last), bodies) : unread];
+        }) };
+}
+/** The const argument `lines`, a part of a tree, end in, when its body is a whole number and nothing else. */
+function treeConst(lines, bodies) {
+    const body = referencesOf(`${lines.join("\n")}\n`).at(-1)?.body;
+    const value = /^ {12}value: Expr \{\n[^\n]*\n {16}kind: Lit\(\n {20}Spanned \{\n {24}node: Int\(\n {28}Pu128\(\n {32}(\d+),\n/m.exec(bodies.get(body ?? "") ?? "")?.[1];
+    return value === undefined ? unread : { name: value, args: [] };
+}
+/** Whether two types, consts or traits of two heads are the same, differ, or can't be told apart from here. */
+function sameType(one, other) {
+    if ("unread" in one || "unread" in other)
+        return "unknown";
+    // An impl's parameters have the same names wherever the same impl is read.
+    if ("parameter" in one || "parameter" in other)
+        return "parameter" in one && "parameter" in other && one.parameter === other.parameter ? "same" : "differs";
+    if (one.name !== other.name)
+        return "differs";
+    const args = sameTypes(one.args, other.args, one.partly === true || other.partly === true, one.name.includes("::"), isToolchainCrate(one.name.split("::")[0]));
+    return args === "same" && (one.vague || other.vague) ? "unknown" : args;
+}
+/** The same of two lists. With `defaults`, those of an item a crate declares, one may leave out what the item has a default for. */
+function sameTypes(one, other, partly, defaults, toolchain) {
+    const shared = Math.min(one.length, other.length);
+    const each = one.slice(0, shared).map((type, index) => sameType(type, other[index]));
+    if (each.includes("differs"))
+        return "differs";
+    const rest = [...one.slice(shared), ...other.slice(shared)];
+    if (rest.length > 0 && !defaults)
+        return "differs";
+    return each.includes("unknown") || !partly && rest.length > 0 && !(toolchain && rest.every(defaultAllocator)) ? "unknown" : "same";
+}
+/** Whether two impls are the same one, differ, or can't be told apart by what their heads name. */
+function sameImpl(one, other) {
+    if (one === undefined || other === undefined)
+        return "unknown";
+    const trait = sameType(one.trait, other.trait);
+    const types = sameTypes(one.types, other.types, false, true, false);
+    return trait === "differs" || types === "differs" ? "differs" : trait === "unknown" || types === "unknown" ? "unknown" : "same";
+}
+/** `text` split at each `separator` that no bracket or `<…>` holds. */
+function splitOutside(text, separator) {
+    const parts = [];
+    let from = 0;
+    let brackets = 0;
+    let angles = 0;
+    for (let at = 0; at < text.length; at++) {
+        const char = text[at];
+        brackets = bracketsAfter(brackets, char);
+        if (brackets > 0)
+            continue;
+        if (char === "<")
+            angles++;
+        else if (closesGeneric(text, at))
+            angles = Math.max(0, angles - 1);
+        else if (char === separator && angles === 0) {
+            parts.push(text.slice(from, at));
+            from = at + 1;
+        }
+    }
+    return [...parts, text.slice(from)];
+}
+const ident = "(?:r#)?[\\p{XID_Start}_]\\p{XID_Continue}*";
+/** A path rustc prints that holds a number, which counts what the crate has of one name, or a `const _`: another build of the crate can count otherwise. */
+const undistinguished = /[#{]|(?:^|::)_(?:::|$)/;
+const lifetime = new RegExp(`^'${ident}$`, "u");
+const written = new RegExp(`^((?:(?:::)?${ident}|\\$crate)(?:::${ident})*)(?:<(.*)>)?$`, "su");
+/**
+ * The identity of the impl whose head, masked Rust with its comments and literals blanked, is `head`: each path in it is
+ * the item rustc resolved it to (`paths`). What isn't a name, a reference, a slice, an array, a tuple or a whole number,
+ * such as another crate's alias, a projection or an expression, isn't read, and neither is a path that two
+ * places of the head write alike and mean differently. Its trait is `resolved`, however the code writes it.
+ */
+function writtenIdentity(head, paths, resolved) {
+    const parts = implParts(head);
+    if (parts === undefined)
+        return undefined;
+    const plain = (text) => text.replace(/(?<![\p{XID_Continue}])r#(?=[\p{XID_Start}_])/gu, "");
+    const generics = /^(?:(?:default|unsafe)\s+)*impl\s*</.exec(head)?.[0].length;
+    const own = new Set();
+    if (generics !== undefined) {
+        let angles = 1;
+        let brackets = 0;
+        let end = generics;
+        for (; end < head.length && angles > 0; end++) {
+            brackets = bracketsAfter(brackets, head[end]);
+            if (brackets === 0 && head[end] === "<")
+                angles++;
+            else if (brackets === 0 && closesGeneric(head, end))
+                angles--;
+        }
+        for (const parameter of splitOutside(head.slice(generics, end - 1), ",")) {
+            const name = new RegExp(`^\\s*(?:const\\s+)?(${ident})`, "u").exec(parameter)?.[1];
+            if (name !== undefined)
+                own.add(plain(name));
+        }
+    }
+    let self = unread;
+    const typeOf = (spaced) => {
+        const text = spaced.trim();
+        const reference = new RegExp(`^&\\s*(?:'${ident}\\s*)?(mut(?!\\p{XID_Continue}))?`, "u").exec(text);
+        if (reference !== null)
+            return { name: reference[1] === undefined ? "&" : "&mut", args: [typeOf(text.slice(reference[0].length))] };
+        const inside = /^[([{]/.test(text) && closes(text) ? text.slice(1, -1) : undefined;
+        if (inside !== undefined && text[0] === "(") {
+            const items = splitOutside(inside, ",");
+            if (items.length === 1 && inside.trim() !== "")
+                return typeOf(inside);
+            return { name: "()", args: (items.at(-1).trim() === "" ? items.slice(0, -1) : items).map(typeOf) };
+        }
+        if (inside !== undefined && text[0] === "[") {
+            const items = splitOutside(inside, ";");
+            return items.length > 2 ? unread : { name: items.length === 2 ? "[;]" : "[]", args: items.map(typeOf) };
+        }
+        if (inside !== undefined)
+            return typeOf(inside);
+        if (/^\d[\d_]*$/.test(text))
+            return { name: text.replace(/_/g, "").replace(/^0+(?=\d)/, ""), args: [] };
+        if (text === "true" || text === "false")
+            return { name: text, args: [] };
+        const path = written.exec(plain(text.replace(/\s*(::|[<>,])\s*/g, "$1")));
+        if (path === null)
+            return unread;
+        const [, name, list] = path;
+        const args = list === undefined ? [] : splitOutside(list, ",").filter(item => item !== "" && !lifetime.test(item)).map(typeOf);
+        if (list === undefined && own.has(name))
+            return { parameter: name };
+        if (list === undefined && name === "Self")
+            return self;
+        const means = paths.filter(entry => entry.written === name);
+        if (means.length === 0)
+            return list === undefined && primitives.has(name) ? { name, args } : unread;
+        if (means.length === 1 && means[0].type !== undefined)
+            return list === undefined ? means[0].type : unread;
+        if (means.length > 1 || !means[0].exact || undistinguished.test(means[0].means))
+            return unread;
+        return { name: means[0].means, args, ...means[0].vague ? { vague: true } : {} };
+    };
+    self = typeOf(parts.self);
+    const trait = written.exec(plain(parts.trait.trim().replace(/\s*(::|[<>,])\s*/g, "$1")));
+    const args = trait?.[2] === undefined ? [] : splitOutside(trait[2], ",").filter(item => item !== "" && !lifetime.test(item)).map(typeOf);
+    const vague = paths.some(entry => entry.means === resolved && entry.vague);
+    return { trait: undistinguished.test(resolved) ? unread : { name: resolved, args: [], ...vague ? { vague: true } : {} }, types: trait === null ? [self, unread] : [self, ...args] };
+}
+/** Whether the bracket that opens masked Rust `text` closes at its end. */
+function closes(text) {
+    let brackets = 0;
+    for (let at = 0; at < text.length; at++) {
+        brackets = bracketsAfter(brackets, text[at]);
+        if (brackets === 0)
+            return at === text.length - 1;
+    }
+    return false;
+}
+/** The name of the trait or type `item` of Verus's log, by the modules it is in, or none for one in a body or a `const _`, which its name alone doesn't tell from another. */
+function loggedName(item) {
+    const { krate, segments } = readVirPath(item);
+    const names = segments.map(segment => segment.namespace === "type" && segment.disambiguator === 0 && segment.name !== "_" ? segment.name : undefined);
+    return names.includes(undefined) ? undefined : [krate, ...names].join("::");
+}
+/** What Verus's log writes some types as, by the name each has in Rust. */
+const loggedWrappers = { Ref: "&", Box: "alloc::boxed::Box", Rc: "alloc::rc::Rc", Arc: "alloc::sync::Arc", Ghost: "verus_builtin::Ghost", Tracked: "verus_builtin::Tracked" };
+const loggedNumbers = { USize: "usize", ISize: "isize", Char: "char", Int: "verus_builtin::int", Nat: "verus_builtin::nat" };
+const loggedPrimitives = { Array: "[;]", Slice: "[]", StrSlice: "str" };
+/** A `(Typ …)` form of Verus's log as a type of an impl's head. */
+function loggedType(form) {
+    if (form?.t !== "list" || form.i[0]?.t !== "atom" || form.i[0].s !== "Typ" || form.i[1]?.t !== "atom")
+        return unread;
+    const [, kind, ...rest] = form.i;
+    const listOf = (node) => node?.t === "list" ? node.i : undefined;
+    const atoms = (node) => listOf(node)?.map(item => item.t === "atom" ? item.s : "") ?? [];
+    const named = (name, args = []) => name === undefined ? unread : { name, args: args.map(loggedType) };
+    const known = (names, name) => name !== undefined && Object.hasOwn(names, name) ? names[name] : undefined;
+    if (kind.s === "Bool" && rest.length === 0)
+        return named("bool");
+    if (kind.s === "TypParam" && rest[0]?.t === "str")
+        return { parameter: rest[0].s };
+    if (kind.s === "ConstInt" && rest[0]?.t === "atom" && /^\d+$/.test(rest[0].s))
+        return named(rest[0].s);
+    if (kind.s === "ConstBool" && rest[0]?.t === "atom" && /^(?:true|false)$/.test(rest[0].s))
+        return named(rest[0].s);
+    if (kind.s === "Float" && rest[0]?.t === "atom" && /^\d+$/.test(rest[0].s))
+        return named(`f${rest[0].s}`);
+    if (kind.s === "MutRef")
+        return named("&mut", rest);
+    if (kind.s === "Int") {
+        const [, range, bits] = atoms(rest[0]);
+        return named(range === "U" || range === "I" ? /^\d+$/.test(bits ?? "") ? `${range.toLowerCase()}${bits}` : undefined : known(loggedNumbers, range));
+    }
+    if (kind.s === "Primitive")
+        return named(known(loggedPrimitives, atoms(rest[0])[1]), listOf(rest[1]) ?? [undefined]);
+    if (kind.s === "Decorate") {
+        const allocator = listOf(rest[1]);
+        return named(known(loggedWrappers, atoms(rest[0])[1]), [rest[2], ...allocator === undefined ? [] : [allocator[2]]]);
+    }
+    if (kind.s === "Datatype") {
+        const [, of, item] = atoms(rest[0]);
+        return named(of === "Tuple" ? "()" : of === "Path" && item ? loggedName(item) : undefined, listOf(rest[1]) ?? [undefined]);
+    }
+    return unread;
+}
+/** The identity of an impl in Verus's log: its trait's path, and the form that holds its type and the trait's arguments. */
+function loggedIdentity(trait, types) {
+    const name = loggedName(trait);
+    return { trait: name === undefined ? unread : { name, args: [] }, types: types?.t === "list" ? types.i.map(loggedType) : [unread] };
+}
+/** The identity of a `Drop` impl in Verus's log, which says of its type just which it is: a type has one `Drop` impl at most. */
+function loggedDrop(trait, self) {
+    const name = loggedName(self);
+    return { ...loggedIdentity(trait, undefined), types: [name === undefined ? unread : { name, args: [], partly: true }] };
+}
+/** `identity` with each name read back through `back`. */
+function renamedIdentity(identity, back) {
+    const type = (one) => "unread" in one ? one : "parameter" in one ? { parameter: back(one.parameter) } : { ...one, name: back(one.name), args: one.args.map(type) };
+    return { trait: type(identity.trait), types: identity.types.map(type) };
+}
+/** `identity` with each name `vague` that leads into a crate which isn't the only one of its name, by `several`. */
+function vagueIdentity(identity, several) {
+    const type = (one) => !("name" in one) ? one : { ...one, args: one.args.map(type), ...one.name.includes("::") && several(one.name.split("::")[0]) ? { vague: true } : {} };
+    return { trait: type(identity.trait), types: identity.types.map(type) };
+}
+/**
+ * Which of `impls` impls, by number, are surely one of a log's `paths`: every way to give each path an impl of its own
+ * gives this one a path that checks it whole. A path is the impls it could be, each with whether the path, when it is
+ * that impl's, checks all of it. An impl is judged by the paths it is linked with, through impls that could be more than
+ * one, and none of them is sure when those can't each have one. The order of the impls and the paths never matters.
+ */
+function surelyPaths(impls, paths) {
+    const pathOf = new Map();
+    const implOf = new Map();
+    /**
+     * Gives `path` an impl, moving other paths to another where that frees one, and says whether it can. With `without`, it
+     * only tries, as though that impl had no path and could take none that checks it whole.
+     */
+    const place = (path, without) => {
+        const from = new Map();
+        const queue = [path];
+        for (const at of queue) {
+            for (const [impl, whole] of paths[at]) {
+                if (from.has(impl) || impl === without && whole)
+                    continue;
+                from.set(impl, at);
+                const held = impl === without ? undefined : pathOf.get(impl);
+                if (held !== undefined) {
+                    queue.push(held);
+                    continue;
+                }
+                if (without !== undefined)
+                    return true;
+                // Back along the way here: each path takes the impl it was tried with, and leaves its own to the one before.
+                for (let free = impl; free !== undefined;) {
+                    const taker = from.get(free);
+                    const left = implOf.get(taker);
+                    pathOf.set(free, taker);
+                    implOf.set(taker, free);
+                    free = left;
+                }
+                return true;
+            }
+        }
+        return false;
+    };
+    const over = paths.flatMap((_, path) => place(path) ? [] : [path]);
+    // What is linked with a path that is left over: nothing says which of them the log holds.
+    const linked = new Set();
+    for (const queue = [...over]; queue.length > 0;) {
+        for (const impl of paths[queue.pop()].keys()) {
+            if (linked.has(impl))
+                continue;
+            linked.add(impl);
+            for (const [path, could] of paths.entries())
+                if (could.has(impl))
+                    queue.push(path);
+        }
+    }
+    return new Set(Array.from({ length: impls }, (_, impl) => impl).filter(impl => {
+        const path = pathOf.get(impl);
+        return path !== undefined && !linked.has(impl) && paths[path].get(impl) === true && !place(path, impl);
+    }));
+}
 /**
  * How a trust list names the impl whose head `text` writes: its trait, its type and its parameters and bounds as written,
  * each path in it by the full path of the item it means, `core::marker::Send for app::Handle`, so a line approves no
@@ -35151,7 +35509,7 @@ function listedName(text, paths) {
     const beside = paths.filter(({ written }) => !placed.has(written)).map(({ written, means }) => `${written} = ${means}`);
     return `${words}${beside.length ? ` (${beside.join(", ")})` : ""}`.trim().replace(/\s+/g, " ").replaceAll("#", "\\u{23}");
 }
-return { readImplHeads, listedName };
+return { readImplHeads, sameType, sameImpl, writtenIdentity, loggedIdentity, loggedDrop, renamedIdentity, vagueIdentity, surelyPaths, listedName };
 })();
 
 // attribute-rules.ts
@@ -36589,26 +36947,47 @@ function macroBodies(code) {
  * a macro on the item, and neither is a tool's (`rustfmt::skip`), whose name a module can take.
  */
 const inertAttribute = /^\s*(?:allow|warn|deny|forbid|expect|cfg|doc|deprecated|must_use|inline|cold|repr|non_exhaustive|macro_export|macro_use|feature|no_std|no_main|recursion_limit|type_length_limit|crate_type|crate_name)\s*(?:[=(]|$)/;
-/** Where the item, statement or expression that starts at `at` of masked Rust `code` may last end: at its body's brace or its `;`, or where what encloses it ends. */
+/** The clauses of a Verus function's contract, whose expressions can hold braces before the body's. */
+const clauseWord = /(?:requires|ensures|default_ensures|returns|recommends|decreases|opens_invariants|no_unwind|invariant|atomically|via|when|with|by)(?![A-Za-z0-9_])/y;
+/** What can only be past an item, the first token after one of its braces: nothing, the end of what encloses it, an attribute, or a word that starts an item and continues no expression. */
+const pastItem = /\s*(?:$|[)\]}#]|(?:pub|fn|mod|impl|trait|struct|enum|union|type|use|static|const|extern|async|default|macro_rules|proof|spec|exec|open|closed|uninterp|broadcast|tracked|ghost|global)(?![A-Za-z0-9_]))/y;
+/**
+ * Where the item, statement or expression that starts at `at` of masked Rust `code` may last end: at its body's brace or
+ * its `;`, or where what encloses it ends. A brace of a function with a contract may be the contract's, so it ends one
+ * only when what follows can't be more of it.
+ */
 function itemEnd(code, at) {
     const bodied = /^(?:pub(?:\s*\([^)]*\))?\s+)?(?:(?:default|unsafe|const|async|safe|extern(?:\s+"[^"]*")?)\s+)*(?:fn|mod|impl|trait|struct|enum|union|macro_rules)(?![A-Za-z0-9_])/.test(code.slice(at, at + 400));
     let brackets = 0;
     let angles = 0;
+    let contract = false;
     for (; at < code.length; at++) {
         const char = code[at];
+        if (bodied && !contract && brackets === 0 && !/[A-Za-z0-9_#']/.test(code[at - 1] ?? "")) {
+            clauseWord.lastIndex = at;
+            contract = clauseWord.test(code);
+            // A contract's `<` compares.
+            if (contract)
+                angles = 0;
+        }
         if ("([{".includes(char))
             brackets++;
         else if (")]}".includes(char)) {
             if (brackets === 0)
                 return at;
             brackets--;
-            if (char === "}" && brackets === 0 && angles === 0 && bodied)
-                return at + 1;
+            if (char === "}" && brackets === 0 && angles === 0 && bodied) {
+                pastItem.lastIndex = at + 1;
+                if (!contract || pastItem.test(code))
+                    return at + 1;
+            }
         }
         else if (brackets > 0)
             continue;
         else if (char === ";")
             return at + 1;
+        else if (contract)
+            continue;
         else if (char === "<")
             angles++;
         else if (closesGeneric(code, at))
@@ -36618,14 +36997,16 @@ function itemEnd(code, at) {
 }
 /** The stretches of masked Rust `code` that an attribute which isn't {@link inertAttribute} is on: a macro may be handed all of each, and write any part of it out. */
 function rewritten(code) {
-    return attributes(code).filter(attribute => !inertAttribute.test(plainAttribute(attribute.inner))).map(attribute => {
-        if (!isInnerAttribute(code, attribute.start))
-            return { start: attribute.start, end: itemEnd(code, pastAttributes(code, attribute.end)) };
-        let end = attribute.end;
-        for (let brackets = 0; end < code.length && brackets >= 0; end++)
-            brackets += "([{".includes(code[end]) ? 1 : ")]}".includes(code[end]) ? -1 : 0;
-        return { start: Math.max(0, enclosingBrace(code, attribute.start)), end };
-    });
+    return attributes(code).filter(attribute => !inertAttribute.test(plainAttribute(attribute.inner))).map(attribute => attributeReach(code, attribute));
+}
+/** What the attribute `attribute` of masked Rust `code` is on, itself included: the item, statement or expression after it, or for an inner one what it stands in. */
+function attributeReach(code, attribute) {
+    if (!isInnerAttribute(code, attribute.start))
+        return { start: attribute.start, end: itemEnd(code, pastAttributes(code, attribute.end)) };
+    let end = attribute.end;
+    for (let brackets = 0; end < code.length && brackets >= 0; end++)
+        brackets += "([{".includes(code[end]) ? 1 : ")]}".includes(code[end]) ? -1 : 0;
+    return { start: Math.max(0, enclosingBrace(code, attribute.start)), end };
 }
 /**
  * The `macro name(…) { … }` and `macro name { … }` definitions of masked Rust `code`, each to its closing brace, or to the
@@ -37129,7 +37510,7 @@ function justify(items, sources, crate, root, files, buildScripts = [], resolved
     }
     return { lines, missing, stray, elsewhere, refused };
 }
-return { readSource, blockTop, itemLine, traitImpls, pastAttributes, buildOnlyAttributes, listedBuildOnlyAttributes, buildOnlyModules, listedBuildOnlyModules, linkingAttributes, linkingPlaces, unmatchedLinking, realPathAsStored, resolveFile, listWord, sourceTrust, justify };
+return { readSource, blockTop, itemLine, traitImpls, pastAttributes, buildOnlyAttributes, listedBuildOnlyAttributes, buildOnlyModules, listedBuildOnlyModules, linkingAttributes, attributeReach, linkingPlaces, unmatchedLinking, realPathAsStored, resolveFile, listWord, sourceTrust, justify };
 })();
 
 // expand.ts
@@ -40920,14 +41301,14 @@ const { findUnzipLines, unzipLine } = module_backends_unzip_rules;
 const { aroundIndex, deriveEntries, derivingExpansion, readHygiene, recordFreeTokens, unmarkedOffset } = module_backends_verus_derives;
 const { buildScriptProblem, erasedPass, expandedItems, expansionDifferences, firstPass, functionCount, ghostNames, headReads, implSelfWritten, implsIn, implTrait, implTraitWritten, macroDefinitions, placesOf, withoutGenerics } = module_backends_verus_expand;
 const { itemHeads } = module_backends_verus_expand_rules;
-const { listedName, readImplHeads } = module_backends_verus_impl_heads;
-const { justify, linkingAttributes, listWord, linkingPlaces, buildOnlyAttributes, listedBuildOnlyAttributes, listedBuildOnlyModules, pastAttributes, readSource, realPathAsStored, resolveFile, sourceTrust, traitImpls, unmatchedLinking } = module_backends_verus_justify;
+const { listedName, loggedDrop, loggedIdentity, readImplHeads, renamedIdentity, sameImpl, surelyPaths, vagueIdentity, writtenIdentity } = module_backends_verus_impl_heads;
+const { attributeReach, justify, linkingAttributes, listWord, linkingPlaces, buildOnlyAttributes, listedBuildOnlyAttributes, listedBuildOnlyModules, pastAttributes, readSource, realPathAsStored, resolveFile, sourceTrust, traitImpls, unmatchedLinking } = module_backends_verus_justify;
 const { closingBracket, lineOf } = module_backends_verus_rust_text_rules;
 const { closingCount, driftOf, isErrorLine, runCut } = module_backends_verus_account_run_rules;
 const { chainOf, folderVerdict, isMine } = module_backends_verus_account_folder_rules;
 const { attributes, headEnd, maskRust, wordEndingAt } = module_backends_verus_rusttext;
 const { readPrinterStops, readVerusDocuments, readVerusRun } = module_readers_verus_run;
-const { crateOf, isVstdPath } = module_backends_verus_trust_list_rules;
+const { crateOf, isToolchainCrate, isVstdPath } = module_backends_verus_trust_list_rules;
 const { compareTrust, describeTrustItems, droppedChecked, trustItems } = module_backends_verus_trust;
 const { TrustLedger } = module_trust_ledger;
 const { insideFolder } = module_mcp_protocol_rules;
@@ -40993,10 +41374,10 @@ function virFacts(log, crate, names = new Map()) {
             specs.push({ file: parseSpan(proxy[1]).file, name: lastRustSegment(friendlyName(parentPath(proxy[2]))), trait: friendlyName(specified) });
         if (fn.owningModule.split("::")[0] !== crate)
             continue;
-        const at = { file: fn.span.file, line: fn.span.line, column: fn.span.column ?? 1, exec: fn.mode === "Exec" };
+        const at = { file: fn.span.file, line: fn.span.line, column: fn.span.column ?? 1, path: fn.path, exec: fn.mode === "Exec", body: fn.body, own: fn.mode === "Spec" || fn.attributes.get("is_external_body") === "true" ? "unknown" : fn.body ? "yes" : "no" };
         const dropped = fn.dropOf === undefined ? undefined : log.traitImpls.get(parentPath(fn.path));
         if (fn.dropOf !== undefined && dropped !== undefined) {
-            methods.push({ ...at, impl: parentPath(fn.path), trait: dropped, self: fn.dropOf });
+            methods.push({ ...at, impl: parentPath(fn.path), trait: dropped, self: fn.dropOf, identity: loggedDrop(dropped, fn.dropOf) });
             continue;
         }
         if (kind === undefined || kind.t !== "list" || kind.i[1]?.t !== "atom" || kind.i[1].s !== "TraitMethodImpl")
@@ -41007,9 +41388,9 @@ function virFacts(log, crate, names = new Map()) {
         if (impl === undefined || trait === undefined)
             continue;
         const self = /^\(\(Typ Datatype \(Dt Path ([^\s()]+)\)/.exec(printNode(fields.get("trait_typ_args") ?? { t: "atom", s: "" }))?.[1];
-        methods.push({ ...at, impl, trait, ...self === undefined ? {} : { self } });
+        methods.push({ ...at, impl, trait, ...self === undefined ? {} : { self }, identity: loggedIdentity(trait, fields.get("trait_typ_args")) });
     }
-    return { specs, starts: new Map([...names].map(([path, { file, line, column }]) => [path, { file, line, column }])), allTraits: new Set([...log.traits].map(friendlyName)), traits: new Set([...log.traits, ...log.traitImpls.values()].map(trait => lastRustSegment(friendlyName(trait)))), types: new Set(log.datatypes.filter(entry => !entry.proxy).map(entry => friendlyName(entry.path))), methods };
+    return { specs, starts: new Map([...names].map(([path, { file, line, column, others }]) => [path, [...others ?? [], { file, line, column }]])), allTraits: new Set([...log.traits].map(friendlyName)), traits: new Set([...log.traits, ...log.traitImpls.values()].map(trait => lastRustSegment(friendlyName(trait)))), types: new Set(log.datatypes.filter(entry => !entry.proxy).map(entry => friendlyName(entry.path))), methods };
 }
 /**
  * Offsets and lines of a text: the line an offset is on, and the offset of a line and a column counted in characters,
@@ -42030,7 +42411,7 @@ async function renamedAccount(crate, packageName, crateName, flags, run, verusVe
             ...account.verified === undefined ? {} : { verified: new Set([...account.verified].map(back)) },
             ...account.checkedDrops === undefined ? {} : { checkedDrops: new Set([...account.checkedDrops].map(back)) },
             ...account.checked === undefined ? {} : { checked: account.checked.map(fn => ({ ...fn, file: back(fn.file), name: back(fn.name) })) },
-            ...account.vir === undefined ? {} : { vir: { specs: account.vir.specs.map(spec => ({ file: back(spec.file), name: back(spec.name), trait: back(spec.trait) })), allTraits: new Set([...account.vir.allTraits].map(back)), traits: new Set([...account.vir.traits].map(back)), types: new Set([...account.vir.types].map(back)), starts: new Map([...account.vir.starts].map(([path, place]) => [back(path), placeBack(place)])), methods: account.vir.methods.map(method => ({ ...placeBack(method), impl: back(method.impl), trait: back(method.trait), ...method.self === undefined ? {} : { self: back(method.self) } })) } },
+            ...account.vir === undefined ? {} : { vir: { specs: account.vir.specs.map(spec => ({ file: back(spec.file), name: back(spec.name), trait: back(spec.trait) })), allTraits: new Set([...account.vir.allTraits].map(back)), traits: new Set([...account.vir.traits].map(back)), types: new Set([...account.vir.types].map(back)), starts: new Map([...account.vir.starts].map(([path, places]) => [back(path), places.map(placeBack)])), methods: account.vir.methods.map(method => ({ ...placeBack(method), path: back(method.path), identity: renamedIdentity(method.identity, back), impl: back(method.impl), trait: back(method.trait), ...method.self === undefined ? {} : { self: back(method.self) } })) } },
             ...account.problems === undefined ? {} : { problems: account.problems.map(back) },
             ...account.unreadable === undefined ? {} : { unreadable: account.unreadable },
         };
@@ -42075,29 +42456,18 @@ const expansionPrinted = (output) => /^#!\[feature\(prelude_import\)\]/m.test(ou
  */
 const expansionRecord = ["-Zunpretty=expanded,hygiene", "-Zverbose-internals"];
 /**
- * `argv`, a POSIX command, run so that the system stops each process of it, whatever started it, once that process has
- * used `seconds` of processor time: one that waits, as cargo does for its lock, isn't stopped, and none outlives its limit.
- */
-const cpuLimited = (argv, seconds) => ["sh", "-c", 'ulimit -S -t "$1" && shift && exec "$@"', "sh", `${seconds}`, ...argv];
-/**
  * The expansion of one target of the crate at `where` as a plain build compiles it, after `cargo clean -p`, in a target
  * directory of its own beside the account's (named for `crate`, the crate `where` is a copy of, if it is one), with the
  * Rust Verus runs on, whatever the crate's own build uses (see toolchainNote). `print` are the flags that say what
  * rustc prints: the expansion, or with {@link expansionRecord} the expansion and rustc's record of it. With
- * `cpuSeconds`, the rustc it runs is stopped after so long.
+ * `timeoutMs`, cargo is stopped after so long, with the rustc it runs; the wait for a build that holds cargo's lock counts.
  */
-async function plainExpansion(where, packageName, flags, run, metadata, crate = where, print = ["-Zunpretty=expanded"], cpuSeconds) {
+async function plainExpansion(where, packageName, flags, run, metadata, crate = where, print = ["-Zunpretty=expanded"], timeoutMs) {
     const target = `${accountTarget(crate, metadata)}-plain`;
     const verus = await verusToolchain(run, where);
     const env = { RUSTC_BOOTSTRAP: "1", ..."toolchain" in verus ? { RUSTUP_TOOLCHAIN: verus.toolchain } : {} };
     await run(["cargo", "clean", "-p", packageName, "--target-dir", checkedAgain(target)], { cwd: where, env });
-    const command = ["cargo", "rustc", "-q", "-p", packageName, ...flags, "--target-dir", target, "--", ...print];
-    if (cpuSeconds === undefined)
-        return run(command, { cwd: where, env });
-    // On Windows cargo ends the rustc it runs when it is stopped itself.
-    if (process.platform === "win32")
-        return run(command, { cwd: where, env, timeoutMs: cpuSeconds * 1_000 });
-    return run(cpuLimited(command, cpuSeconds), { cwd: where, env });
+    return run(["cargo", "rustc", "-q", "-p", packageName, ...flags, "--target-dir", target, "--", ...print], { cwd: where, env, ...timeoutMs === undefined ? {} : { timeoutMs } });
 }
 /** The Rust toolchain the Verus on PATH runs on, as `verus --version` names it (`1.100.0-x86_64-unknown-linux-gnu`), or why it names none. */
 async function verusToolchain(run, cwd) {
@@ -42753,7 +43123,7 @@ async function compiledImpls(crate, packageName, crateName, flags, edition, run,
         // one, none is credited and the account fails.
         const candidates = types.flatMap((type, index) => type.impls.filter(({ impl }) => impl.reference !== undefined).map(entry => ({ type, index, ...entry })));
         let macros = [];
-        if (candidates.length || wantsMacros) {
+        if (candidates.length || wantsMacros || !accounted(impls)) {
             const recorded = await plainExpansion(copy.at(crate), packageName, flags, run, metadata, crate, expansionRecord);
             const record = recorded.exit_code === 0 ? readHygiene(recorded.stdout) : undefined;
             const derivedHeads = (output, mask) => implsIn(output, mask).filter(head => /#\[automatically_derived\b/.test(head.attributes));
@@ -42774,10 +43144,15 @@ async function compiledImpls(crate, packageName, crateName, flags, edition, run,
                 for (const [index, head] of compared.entries())
                     recordedOf.set(head.at, recordedHeads[index]);
             const placeOf = copiedPlaces(copy.at(crate), copied);
-            macros = (record?.expansions ?? []).flatMap(expansion => {
-                const place = expansion?.macro !== undefined && expansion.call?.root ? placeOf(expansion) : undefined;
-                return place === undefined ? [] : [{ kind: expansion.kind, path: expansion.macro.path, source: place.source, start: place.start, end: place.end }];
+            const ranFrom = (record?.expansions ?? []).flatMap(expansion => {
+                const place = placeOf(expansion);
+                return place === undefined || expansion.kind === "" ? [] : [{ kind: expansion.kind, path: expansion.macro?.path ?? "", ...place }];
             });
+            macros = ranFrom.filter(macro => macro.root && macro.path !== "");
+            const handed = record === undefined ? () => true : handedOver(ranFrom, metadata);
+            for (const impl of impls)
+                if (impl.site !== undefined)
+                    impl.handed = handed(impl.site);
             const proven = writtenByBuiltin(record, placeOf, packageDir);
             for (const { type, index, impl, at } of candidates) {
                 const writer = references.writers?.[index]?.get(traitKey(impl.trait));
@@ -42792,7 +43167,7 @@ async function compiledImpls(crate, packageName, crateName, flags, edition, run,
         }
         // An `impl` no reading here accounts for, in a type (`impl Trait`) or a macro's definition, is counted, never read.
         if (!accounted(impls) || [...mask.code.matchAll(/(?<![\p{XID_Continue}])impl(?![\p{XID_Continue}])/gu)].length !== written.length) {
-            const why = await nameImpls(heads, copy.at(crate), packageName, flags, run, metadata, crate);
+            const why = await nameImpls(heads, copy.at(crate), packageName, crateName, flags, run, metadata, crate);
             if (why !== undefined)
                 return { error: why };
         }
@@ -42809,23 +43184,48 @@ async function compiledImpls(crate, packageName, crateName, flags, edition, run,
         await copy.remove();
     }
 }
-/** How many seconds of processor time rustc may take to print the names of one crate, of any size it builds in a fraction of that. */
-const namesSeconds = 300;
+/**
+ * Whether a macro was given the tokens of the impl at a place of the sources, by rustc's record of each macro it ran
+ * (`ran`, those a macro's own rule calls among them): a call around it, or an attribute on it or on what encloses it. Such
+ * a macro can write the impl's attributes, the account's mark among them, on another impl, and other tokens where the
+ * impl's were, or where its own tokens end, which is where an impl right after them starts. Rust's own macros and
+ * Verus's write what they are given as it stands.
+ */
+function handedOver(ran, metadata) {
+    const reaches = new Map();
+    const written = new Map();
+    for (const { kind, path, source, start, end } of ran) {
+        const crate = path.split("::")[0];
+        if (isToolchainCrate(crate) && !sharedCrateName(crate, metadata))
+            continue;
+        if (!written.has(source))
+            written.set(source, attributes(source.code));
+        const attribute = kind === "Bang" ? undefined : written.get(source).filter(entry => entry.start <= start && start < entry.end).at(-1);
+        reaches.set(source, [...reaches.get(source) ?? [], attribute === undefined ? { start, end } : attributeReach(source.code, attribute)]);
+    }
+    return ({ source, at }) => (reaches.get(source) ?? []).some(reach => reach.start <= at && at <= reach.end);
+}
+/**
+ * How many minutes rustc may take to print the names of one crate. It takes seconds for a crate of a few megabytes; the
+ * rest is for a slow machine and for another build, which cargo may wait for before it runs rustc.
+ */
+const namesMinutes = 30;
 /**
  * Has rustc say what the head of each impl of `heads` names, and writes that in the impl, or says why it can't be told:
  * rustc prints the HIR of the copy at `where` of the crate at `crate`, which holds the same impls as the expansion they
  * were read from, one for one and, among those written alike, in the same order. The HIR is hundreds of times as long as
  * the source, so it goes to a file.
  */
-async function nameImpls(heads, where, packageName, flags, run, metadata, crate) {
+async function nameImpls(heads, where, packageName, crateName, flags, run, metadata, crate) {
     const scratch = await mkdtemp(join(tmpdir(), "pdd-kit-verus-names-"));
     let resolved;
     try {
         const tree = join(scratch, "crate.hir");
-        const printed = await plainExpansion(where, packageName, flags, run, metadata, crate, ["--cap-lints=allow", "-Zunpretty=hir-tree", "-o", tree], namesSeconds);
-        // Past its limit cargo says which signal ended rustc; on Windows only the runner knows.
+        const printed = await plainExpansion(where, packageName, flags, run, metadata, crate, ["--cap-lints=allow", "-Zunpretty=hir-tree", "-o", tree], namesMinutes * 60_000);
+        if (printed.timed_out)
+            return `rustc didn't say within ${namesMinutes} minutes which trait and type each impl names, so it was stopped with everything it had started: if another build held cargo's lock, run this again once that build ends; if none did, move a large table or generated code out of this crate`;
         if (printed.exit_code !== 0)
-            return `rustc didn't say which trait and type each impl names, for which it has ${namesSeconds / 60} minutes of processor time (if it needs more, move a large table or generated code out of this crate): ${printed.timed_out ? "it was stopped" : printedTail(lastChars(printed.stderr.trim(), 600))}`;
+            return `rustc doesn't say which trait and type each impl names: ${printedTail(lastChars(printed.stderr.trim(), 600))}`;
         resolved = existsSync(tree) ? await readImplHeads(createReadStream(tree, { encoding: "utf8", highWaterMark: 1024 * 1024 })) : undefined;
     }
     finally {
@@ -42860,6 +43260,11 @@ async function nameImpls(heads, where, packageName, flags, run, metadata, crate)
         const unpinned = names.unpinned ?? (shared === undefined ? undefined : sharedName(shared));
         if (unpinned !== undefined)
             impl.unpinned = unpinned;
+        // A path into a crate whose name another has too, as a binary often has its library's, doesn't say which it is in.
+        const several = (name) => sharedCrateName(name, metadata) || flags[0] === "--bin" && name === crateName && metadata.packages.some(entry => libraryName(entry) === name);
+        const identity = writtenIdentity(head.head, names.paths, names.trait);
+        if (identity !== undefined)
+            impl.identity = vagueIdentity(identity, several);
     }
     return undefined;
 }
@@ -44344,16 +44749,27 @@ function compilersItemsOf(items, implNames, compilers, crate, root) {
         return implsOf.get(key) === 1 && name.trait === friendlyName(item.trait) && path !== undefined && credited.has(`${key}\0${path}\0${name.line}`);
     });
 }
+/** Whether rustc's built-in derive wrote the impl, by rustc's own record. */
+const byCompiler = (impl) => impl.derived && impl.reference === true && impl.builtin !== undefined && "derive" in impl.builtin;
 /**
  * The impls of `impls`, a build's, that Verus verified: the compiler's own record says it checked each. An impl path in
- * the log (`vir`) belongs to the impl that is written where rustc says the path's impl starts, when its every method
- * starts inside that impl's exact span too, and in no impl written inside it: a macro called in a method's body can write
- * an impl whose methods stand there as well. The impl is verified when as many paths belong to it as the expansion has copies of it (one per call of the
- * `macro_rules!` it is written in), and each copy takes one of its own: of the copy's trait, for its Self type, with a
- * function of any mode, and with as many that run as the copy has. Where it sits, or a line number, never decides.
+ * the log (`vir`) is at the impl that is written where rustc says the path's impl starts, when its every method starts
+ * inside that impl's exact span too, and in no impl written inside it: a macro called in a method's body can write an
+ * impl whose methods stand there as well. It can be an impl there, one per call of the `macro_rules!` they are written
+ * in, when it is of its trait, for its Self type, with a function of any mode, and with as many that run as it has.
+ *
+ * A macro can also write another impl in the very place of the one it was given, so a place alone doesn't say which of
+ * the two Verus checked. An impl counts as verified when every way to give each of the log's paths an impl of its own
+ * gives this one a path (surelyPaths). What a path and an impl are of, down to the arguments, says whether the path could
+ * be that impl's (sameImpl), and rustc compiles no two impls that are the same there, so one that surely is leaves no
+ * other. Only an impl written there could, or one a macro wrote or was given the tokens of (`handed`). An impl also needs
+ * a path at the place it is written: one nothing places is never verified.
+ *
+ * Until rustc has named the impls, they are only counted: they count when each has a path at its own place, and no other
+ * impl is left for Verus to have checked. An impl with no function that runs can have its place taken by one that only
+ * the verifier compiles, which no count shows, so a macro that was given its tokens leaves it open.
  */
 function verifiedAmong(impls, vir, sources, dir, root) {
-    const verifiedImpls = new Set();
     const indexes = new Map();
     const spans = impls.flatMap(impl => impl.site === undefined ? [] : [impl.site]);
     const placed = ({ file, line, column }) => {
@@ -44366,7 +44782,7 @@ function verifiedAmong(impls, vir, sources, dir, root) {
         return { source, offset: indexes.get(source).offsetOf(line, column) };
     };
     const paths = new Map();
-    for (const method of vir.methods) {
+    for (const [key, method] of ownMethods(vir)) {
         const start = placed(method);
         let owner;
         if (start !== undefined) {
@@ -44375,39 +44791,59 @@ function verifiedAmong(impls, vir, sources, dir, root) {
             for (const span of spans)
                 if (span.source === source && span.at <= offset && offset < span.stop && (innermost === undefined || span.at > innermost.at))
                     innermost = { index: span.index, at: span.at };
-            const written = innermost === undefined || !vir.starts.has(method.impl) ? undefined : placed(vir.starts.get(method.impl));
-            if (written?.source === source && written.offset === innermost.at)
+            const starts = innermost === undefined ? [] : (vir.starts.get(method.impl) ?? []).map(placed);
+            if (starts.some(written => written?.source === source && written.offset === innermost.at))
                 owner = innermost.index;
         }
-        const entry = paths.get(method.impl) ?? { methods: [], owner, mixed: false };
+        const entry = paths.get(key) ?? { methods: [], owner, mixed: false };
         if (entry.methods.length && entry.owner !== owner)
             entry.mixed = true;
         entry.methods.push(method);
-        paths.set(method.impl, entry);
+        paths.set(key, entry);
     }
-    const bySite = new Map();
-    for (const impl of impls)
-        if (impl.site !== undefined)
-            bySite.set(impl.site.index, [...bySite.get(impl.site.index) ?? [], impl]);
-    for (const [index, copies] of bySite) {
-        const owned = [...paths.values()].filter(entry => !entry.mixed && entry.owner === index);
-        if (owned.length !== copies.length)
+    const same = (impl, { methods }) => sameImpl(impl.identity, methods[0].identity);
+    const running = ({ methods }) => methods.filter(method => method.exec).length;
+    const alike = (impl, entry) => impl.traitName === lastRustSegment(friendlyName(entry.methods[0].trait)) && same(impl, entry) !== "differs";
+    const isAt = (impl, entry) => impl.site !== undefined && impl.site.index === entry.owner;
+    const fits = (impl, entry) => isAt(impl, entry) && alike(impl, entry) && running(entry) === impl.methods
+        && (entry.methods[0].self === undefined || !/^[A-Za-z_][A-Za-z0-9_:]*$/.test(impl.shown) || friendlyName(entry.methods[0].self) === impl.self);
+    // The path checks the impl whole: it has each of its functions, and isn't one that only the verifier compiles.
+    const whole = (impl, entry) => running(entry) === impl.methods && (impl.methods > 0 || impl.handed === false || same(impl, entry) === "same");
+    const left = impls.filter(impl => !byCompiler(impl));
+    const named = impls.some(impl => impl.listed !== undefined);
+    const entries = [...paths.values()].filter(entry => !entry.mixed && entry.owner !== undefined);
+    const could = entries.map(entry => {
+        const each = [...left.entries()].filter(([, impl]) => named ? alike(impl, entry) && (isAt(impl, entry) || impl.site === undefined || impl.handed !== false) : fits(impl, entry));
+        const sure = each.filter(([, impl]) => same(impl, entry) === "same");
+        return new Map((sure.length > 0 ? sure : each).map(([index, impl]) => [index, whole(impl, entry)]));
+    });
+    const surely = surelyPaths(left.length, could);
+    const verified = left.filter((impl, index) => surely.has(index) && entries.some(entry => fits(impl, entry)));
+    return named || verified.length === left.length ? new Set(verified) : new Set();
+}
+/**
+ * The methods in `vir` that are the crate's own, each with a key of the impl it is of. A binary's log holds its library's
+ * impls too, at the same paths when the two crates share a name, and in the same places when they share a file. A
+ * library's method that runs or proves has no body there; any other is the binary's own when the log has it as often as
+ * it has impls at that path and place.
+ */
+function ownMethods(vir) {
+    const placeKey = ({ file, line, column }) => `${file}\0${line}\0${column}`;
+    const alike = new Map();
+    for (const method of vir.methods) {
+        if (method.own === "no")
             continue;
-        const taken = new Set();
-        const matched = copies.filter(copy => {
-            const fit = owned.find(entry => !taken.has(entry)
-                && copy.traitName === lastRustSegment(friendlyName(entry.methods[0].trait))
-                && (entry.methods[0].self === undefined || !/^[A-Za-z_][A-Za-z0-9_:]*$/.test(copy.shown) || friendlyName(entry.methods[0].self) === copy.self)
-                && entry.methods.filter(method => method.exec).length === copy.methods);
-            if (fit !== undefined)
-                taken.add(fit);
-            return fit !== undefined;
-        });
-        if (matched.length === copies.length)
-            for (const copy of copies)
-                verifiedImpls.add(copy);
+        const key = `${method.path}\0${placeKey(method)}`;
+        alike.set(key, [...alike.get(key) ?? [], method]);
     }
-    return verifiedImpls;
+    return [...alike.values()].flatMap(methods => {
+        const method = methods.find(one => one.body) ?? methods[0];
+        const starts = vir.starts.get(method.impl) ?? [];
+        const crates = Math.max(1, ...starts.map(start => starts.filter(other => placeKey(other) === placeKey(start) && other.file === method.file).length));
+        if (method.own === "unknown" && methods.length < crates)
+            return [];
+        return [[new Set(starts.map(placeKey)).size > 1 ? `${method.impl}\0${method.file}` : method.impl, method]];
+    });
 }
 /** What tells an item of one log from another's, in a binary's log beside its library's when the two crates share a name: what it is, its path and where it is written. */
 const itemPlace = (item) => `${item.id}\0${item.path}\0${item.file}\0${item.line}`;
@@ -44606,7 +45042,6 @@ async function trustAccount(opened, expectFile, spawner, release, files) {
             const rustcUses = await langTraits(run, crate);
             const { vir } = account;
             const trusts = (impl) => impl.unsafe || !("error" in rustcUses) && rustcUses.has(impl.traitName) || vir?.traits.has(impl.traitName) === true;
-            const byCompiler = (impl) => impl.derived && impl.reference === true && impl.builtin !== undefined && "derive" in impl.builtin;
             // The items a binary's log holds of its library, which this build doesn't compile: the library's own run answers for them.
             const itsOwn = (account.items ?? []).filter(item => !item.ignored && (flags[0] === "--lib" || !libraryTrust.has(itemPlace(item))));
             const drops = itsOwn.filter(item => item.id === "drop");
@@ -44878,9 +45313,18 @@ async function trustAccount(opened, expectFile, spawner, release, files) {
     lines.push(...verdict.lines);
     return { lines, matches: verdict.justified, ...verdict.justified ? {} : refusal };
 }
-/** The commands that run now, and the signal that stopped the committed gate, after which it starts no other. */
-const running = new Set();
+/** The commands that run now, each with the folder it runs in, and the signal that stopped the committed gate, after which it starts no other. */
+const running = new Map();
 let gateStopped;
+/**
+ * Ends `child`, a command run in `cwd`, with every program it started: on Windows Node ends the command alone, so
+ * Windows' own taskkill ends the rest first.
+ */
+function endCommand(child, cwd) {
+    if (process.platform === "win32" && child.pid !== undefined)
+        windowsTool("taskkill.exe", ["/PID", `${child.pid}`, "/T", "/F"], [cwd]);
+    killProcessTree(child);
+}
 /** Runs a command the way the committed script does, with Node's own `spawn`. */
 const spawnCommand = (argv, options) => new Promise(done => {
     const env = options.clean ? { ...options.env } : { ...process.env, ...options.env };
@@ -44909,7 +45353,7 @@ const spawnCommand = (argv, options) => new Promise(done => {
         return done({ exit_code: null, stdout: "", stderr: stopped, timed_out: false, error: stopped });
     }
     const child = spawn(program, argv.slice(1), { cwd: options.cwd, env, stdio: ["ignore", "pipe", "pipe"] });
-    running.add(child);
+    running.set(child, options.cwd);
     const stdout = [];
     const stderr = [];
     let timedOut = false;
@@ -44919,9 +45363,9 @@ const spawnCommand = (argv, options) => new Promise(done => {
     const ended = { stdout: false, stderr: false };
     const timer = options.timeoutMs === undefined ? undefined : setTimeout(() => {
         timedOut = true;
-        // Once the command has exited, what holds its output is a process it started, which killing it wouldn't end.
+        // Once the command has exited, what holds its output is a process it started, which nothing links to it any more.
         if (exited === undefined)
-            child.kill("SIGKILL");
+            endCommand(child, options.cwd);
         else
             finish(exited.code);
     }, options.timeoutMs);
@@ -45031,8 +45475,8 @@ async function checkTrust(args, release) {
     for (const name of ["SIGINT", "SIGTERM", "SIGHUP"]) {
         process.once(name, () => {
             gateStopped ??= name;
-            for (const child of running)
-                killProcessTree(child);
+            for (const [child, cwd] of running)
+                endCommand(child, cwd);
         });
     }
     const exitCode = await checkedTrust(args, release);
@@ -45075,7 +45519,7 @@ async function checkedTrust(args, release) {
     process.stdout.write(`${account.lines.join("\n")}\n`);
     return account.matches ? 0 : 1;
 }
-return { cargoMetadata, cargoPackages, accountTarget, accountTargetProblem, accountFolders, accountTargetsHome, accountTargetsMark, systemToolTimeoutMs, boundedRun, windowsToolPath, cutShort, logDrift, buildFolders, specModuleName, specModulePaths, cpuLimited, forgetBinary, itemMarkPlaces, langTraits, refutedItems, judgeRefute, refuteTargets, refuteRuns, refuteNameProblem, spotsIn, rustToolchainReady, archivedRust, buildEnvironment, verusBundleName, verusPlatforms, verusInstallLines, verusToolsBundle, missingVerus, accountRunner, onPath, buildConfigProblems, configEntries, trustAccount, spawnCommand, verusGateCall, noFiles, filesWithExpect, verusGateOptions, nameVerusZ3, checkTrust };
+return { cargoMetadata, cargoPackages, accountTarget, accountTargetProblem, accountFolders, accountTargetsHome, accountTargetsMark, systemToolTimeoutMs, boundedRun, windowsToolPath, cutShort, logDrift, buildFolders, specModuleName, specModulePaths, forgetBinary, itemMarkPlaces, langTraits, refutedItems, judgeRefute, refuteTargets, refuteRuns, refuteNameProblem, spotsIn, rustToolchainReady, archivedRust, buildEnvironment, verusBundleName, verusPlatforms, verusInstallLines, verusToolsBundle, missingVerus, accountRunner, onPath, buildConfigProblems, configEntries, trustAccount, spawnCommand, verusGateCall, noFiles, filesWithExpect, verusGateOptions, nameVerusZ3, checkTrust };
 })();
 
 const verusGateModule = module_backends_verus_account;

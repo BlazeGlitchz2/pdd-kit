@@ -9,11 +9,11 @@ import { test, type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 
-import { cpuLimited, itemMarkPlaces, refutedItems, spawnCommand, trustAccount, type RunCommand } from "../src/backends/verus/account.ts";
+import { itemMarkPlaces, refutedItems, spawnCommand, trustAccount, type RunCommand } from "../src/backends/verus/account.ts";
 import { justifiedLine } from "../src/trust/ledger.ts";
 import { erasedPass, expandedItems, expansionDifferences, firstPass, ghostNames, implsIn, implTrait, implTraitWritten, placesOf, withoutGenerics } from "../src/backends/verus/expand.ts";
 import { itemHeads } from "../src/backends/verus/expand-rules.ts";
-import { buildOnlyAttributes, buildOnlyModules, justify, linkingAttributes, listedBuildOnlyAttributes, listedBuildOnlyModules, readSource, resolveFile, sourceTrust, traitImpls, unmatchedLinking } from "../src/backends/verus/justify.ts";
+import { attributeReach, buildOnlyAttributes, buildOnlyModules, justify, linkingAttributes, listedBuildOnlyAttributes, listedBuildOnlyModules, readSource, resolveFile, sourceTrust, traitImpls, unmatchedLinking } from "../src/backends/verus/justify.ts";
 import { verusRelease } from "../src/backends/verus/release.ts";
 import { maskRust } from "../src/backends/verus/rusttext.ts";
 import { UsageError } from "../src/backends/tool-help.ts";
@@ -2022,12 +2022,14 @@ test("real Verus: a trust list's line pins the impl it names by the trait and th
     matches(await account(both, names));
 });
 
-test("a command run with a limit of processor time has every program it starts stopped at it, and one that waits is not", { skip: process.platform === "win32" }, async () => {
+test("a command past its time limit is ended with every program it started, one in a process group of its own among them; one within it is left alone", { skip: process.platform === "win32" }, async () => {
     const dir = temporary("pdd-kit-limit-");
-    const spins = await spawnCommand(cpuLimited(["sh", "-c", `"$0" -e "for (;;) {}"; echo "ended $?"`, process.execPath], 1), { cwd: dir });
-    assert.deepEqual([spins.exit_code, spins.stdout], [0, "ended 152\n"], "a signal, SIGXCPU, ends the program the command started");
-    const waits = await spawnCommand(cpuLimited(["sh", "-c", "sleep 2; echo \"$0\"", "a  b"], 1), { cwd: dir });
-    assert.deepEqual([waits.exit_code, waits.stdout], [0, "a  b\n"]);
+    // What a command started holds its output open for as long as it runs, so output cut short means some of it still does.
+    for (const script of ["sleep 600 & wait", "(sleep 600 & sleep 600) & wait", "set -m; sleep 600 & wait"]) {
+        const ended = await spawnCommand(["sh", "-c", `echo started; ${script}`], { cwd: dir, timeoutMs: 1_000 });
+        assert.deepEqual([ended.timed_out, ended.exit_code, ended.stdout, ended.stdout_truncated], [true, null, "started\n", undefined], script);
+    }
+    assert.deepEqual(await spawnCommand(["sh", "-c", "sleep 1 & wait; echo \"$0\"; exit 3", "a  b"], { cwd: dir, timeoutMs: 60_000 }), { exit_code: 3, stdout: "a  b\n", stderr: "", timed_out: false });
 });
 
 test("real Verus: a trust list's line stops matching when an import, a crate or a macro call behind its name changes; a Drop impl Verus checks in a library needs no line where a binary uses the type; and rustc is asked for names only when they decide something, for a limited time", { skip: realVerus, timeout: 1_800_000 }, async t => {
@@ -2051,15 +2053,15 @@ test("real Verus: a trust list's line stops matching when an import, a crate or 
     const once = 'outside = { path = "../outside" }\n';
     await depends(once);
     const proven = "use vstd::prelude::*;\nverus! {\npub struct Kept { pub x: u64 }\npub trait Tag<K> { fn f(&self) -> (r: u64) ensures r < 10, { 3 } }\npub fn inc(x: u64) -> (r: u64) requires x < 1000, ensures r == x + 1, { x + 1 }\n}\n";
-    const asked: string[] = [];
-    const limited = cpuLimited([], 300).join(" ");
+    const asked: (number | undefined)[] = [];
     let longest = 0;
     let late = false;
     const run: RunCommand = async (argv, options) => {
         if (!argv.includes("-Zunpretty=hir-tree")) return spawnCommand(argv, options);
-        asked.push(argv.slice(0, 5).join(" "));
+        assert.equal(argv[0], "cargo", "no shell reads the command");
+        asked.push(options.timeoutMs);
         longest = Math.max(...(await readFile(join(options.cwd, "src", "lib.rs"), "utf8")).split("\n").map(line => line.length));
-        return late ? { exit_code: 101, stdout: "", stderr: "process didn't exit successfully: `rustc` (signal: 24, SIGXCPU: cpu time limit exceeded)", timed_out: false } : spawnCommand(argv, options);
+        return late ? { exit_code: null, stdout: "", stderr: "", timed_out: true } : spawnCommand(argv, options);
     };
     const account = async (files: Record<string, string>, listed?: readonly string[]) => {
         await rm(join(dir, "src"), { recursive: true, force: true });
@@ -2153,10 +2155,10 @@ test("real Verus: a trust list's line stops matching when an import, a crate or 
     matches(await account({ "lib.rs": settled }, []));
     assert.deepEqual(asked, [], "each impl is accounted for");
     justified(await account({ "lib.rs": `${settled}impl core::fmt::Display for Plain { fn fmt(&self, _: &mut core::fmt::Formatter<'_>) -> core::fmt::Result { Ok(()) } }\n` }));
-    assert.deepEqual(asked, [limited], "what trait an impl is of is rustc's to say");
+    assert.deepEqual(asked, [1_800_000], "what trait an impl is of is rustc's to say");
     assert.ok(longest > 0 && longest < 2_000, "rustc reads the table over many lines, as it reads a line again for each token on it");
     justified(await account({ "lib.rs": `${settled}macro_rules! silent { () => { impl Tag<u16> for Plain {} } }\n` }));
-    assert.deepEqual(asked, [limited], "an `impl` no reading of the build accounts for is rustc's to tell too");
+    assert.deepEqual(asked, [1_800_000], "an `impl` no reading of the build accounts for is rustc's to tell too");
     matches(await account({ "lib.rs": `${proven}${table}${own}` }, ["unsafe_impl core::marker::Send for base_probe::H"]));
     const same = `${proven}verus! { #[derive(PartialEq)] pub struct T { pub x: u64 } }\nimpl outside::Same for T {}\n`;
     assert.match((await account({ "lib.rs": same })).join("\n"), /^MISSING {4}trait impl outside::Same for base_probe::T, a trait Verus knows/m);
@@ -2167,7 +2169,7 @@ test("real Verus: a trust list's line stops matching when an import, a crate or 
 
     late = true;
     const over = await account({ "lib.rs": same });
-    assert.match(over.join("\n"), /^UNEXPANDED base_probe --lib: so which impls the build compiles is unknown: rustc didn't say which trait and type each impl names, for which it has 5 minutes of processor time .*SIGXCPU: cpu time limit exceeded/m);
+    assert.match(over.join("\n"), /^UNEXPANDED base_probe --lib: so which impls the build compiles is unknown: rustc didn't say within 30 minutes which trait and type each impl names, so it was stopped with everything it had started: if another build held cargo's lock, run this again once that build ends/m);
     assert.notEqual(over.at(-1), justifiedLine);
 });
 
@@ -2200,6 +2202,171 @@ test("real Verus: an impl a macro writes inside another, which Verus verifies, l
     assert.equal(listed.at(-1), `trust account: matches ${list}`, listed.join("\n"));
     const reasoned = await account(nested("// TRUSTED(Tag<u8>): the probe says so.\n// TRUSTED(Tag<u16>): Verus checks it, and nothing places it.\n", ""));
     assert.equal(reasoned.at(-1), justifiedLine, reasoned.join("\n"));
+});
+
+test("an attribute reaches past the body of the function it is on, whatever braces the function's contract holds, and to the end of what encloses it when that can't be told", () => {
+    const reach = (text: string) => {
+        const { code } = maskRust(text);
+        const start = code.indexOf("#[dep::m]");
+        const { end } = attributeReach(code, { start, end: start + "#[dep::m]".length });
+        return text.slice(end).trim();
+    };
+    const body = "{ impl A for B { fn f() {} } }";
+    for (const contract of ["", "requires x == 1, ensures if x == 1 { true } else { false },", "ensures match x { 1 => true, _ => false },", "requires x < 9, S { a: 1 } == s", "ensures if x == 1 { true } else { false } decreases x", "requires ({ x == 1 }), returns S { a: x }", "ensures x > 1 ==> { true }"]) {
+        for (const after of ["", "}", "fn next() {}", "pub fn next() {}", "#[a] struct N;", "impl C for D {}", "verus_specs();"]) {
+            const rest = reach(`#[dep::m] pub fn held(x: u64) -> (r: u64) ${contract} ${body} ${after}`);
+            assert.ok(rest === after || after === "verus_specs();" && contract !== "" && rest === "", `${contract} … ${after}: ${rest}`);
+        }
+    }
+    const long = `/* ${"a long comment. ".repeat(400)} */`;
+    assert.equal(reach(`#[dep::m] fn held(x: u64) requires if x == 1 { true } ${long} else { false }, ${body} fn next() {}`), "fn next() {}");
+    assert.equal(reach(`#[dep::m] fn held(x: u64) requires if x == 1 { true } else { false }, ${body} ${long} fn next() {}`), `${long} fn next() {}`);
+    assert.equal(reach(`#[dep::m] fn held(x: u64) requires if x == 1 { true } else { false }, ${body} ${long} odd {}`), "", "it can't be told");
+    assert.equal(reach(`mod m { #[dep::m] fn held() ensures S { a: 1 } == s ${body} odd {} } fn out() {}`), "} fn out() {}", "to the end of the module");
+    assert.equal(reach("#[dep::m] impl A for C<{ 1 }> { } struct N;"), "struct N;");
+    assert.equal(reach("#[dep::m] mod a; mod b {}"), "mod b {}");
+});
+
+/** A probe that depends on fixtures/verus-macros/place_macros, and the accounts of sources written in it. */
+async function placeProbe(t: TestContext) {
+    const dir = await realProbe(t, "base_probe");
+    await cp(join(probeMacros, "place_macros"), join(dirname(dir), "place_macros"), { recursive: true });
+    const manifest = join(dir, "Cargo.toml");
+    await writeFile(manifest, (await readFile(manifest, "utf8")).replace("[dependencies]\n", `[dependencies]\nplace_macros = { path = "../place_macros" }\n`));
+    const list = join(dir, "trusted.txt");
+    const declared = "use vstd::prelude::*;\nverus! {\npub struct T;\npub struct U;\npub trait Tag<K> { fn f(&self) -> (r: u64) ensures r < 10, { 3 } }\npub trait Pick { type X; }\nimpl Pick for u8 { type X = u16; }\nimpl Pick for u32 { type X = u64; }\npub fn inc(x: u64) -> (r: u64) requires x < 1000, ensures r == x + 1, { x + 1 }\n}\npub mod other { use vstd::prelude::*; verus! { pub trait Tag<K> { fn f(&self) -> (r: u64) ensures r < 10, { 3 } } } }\n";
+    const account = async (files: Record<string, string>, listed?: readonly string[]) => {
+        for (const name of await readdir(join(dir, "src"))) await rm(join(dir, "src", name));
+        for (const [name, text] of Object.entries(files)) await writeFile(join(dir, "src", name), name === "lib.rs" && !text.startsWith("use vstd::prelude::*;") ? `${declared}${text}` : text);
+        if (listed !== undefined) await writeFile(list, `${listed.join("\n")}\n`);
+        return (await trustAccount(dir, listed === undefined ? undefined : list, spawnCommand, verusRelease)).lines;
+    };
+    /**
+     * The impls of `Tag` a list must name for `files` are exactly `impls`, and with every name it asks for it matches;
+     * without a list each is MISSING its comment, and nothing else of `Tag` is.
+     */
+    const unverified = async (files: Record<string, string>, impls: readonly string[], about: string) => {
+        const picks = ["trait_impl base_probe::Pick for u8", "trait_impl base_probe::Pick for u32"];
+        const lines = await account(files, picks);
+        const names = lines.flatMap(line => /^NOT LISTED (\S+ .*?) {2}/.exec(line)?.[1] ?? []);
+        assert.deepEqual(names.filter(name => name.startsWith("trait_impl")).sort(), impls.map(name => `trait_impl ${name}`).sort(), `${about}\n${lines.join("\n")}`);
+        const matched = await account(files, [...picks, ...names]);
+        assert.equal(matched.at(-1), `trust account: matches ${list}`, `${about}\n${matched.join("\n")}`);
+        const inline = await account(files);
+        assert.equal(inline.filter(line => /^MISSING {4}trait impl (?!Pick )/.test(line)).length, impls.length, `${about}\n${inline.join("\n")}`);
+    };
+    return { account, unverified };
+}
+
+test("real Verus: a macro that writes a verified impl where the source writes another swaps neither's status, with a trust list and without one: they are told apart by their traits, types and arguments, and where those can't decide, neither counts as verified", { skip: realVerus, timeout: 1_800_000 }, async t => {
+    await ownTargetDir(t, "verus-same-place");
+    useRealVerus(t);
+    const { account, unverified } = await placeProbe(t);
+    const lib = (text: string) => ({ "lib.rs": text });
+    const [u8, u16] = ["base_probe::Tag<u8> for base_probe::T", "base_probe::Tag<u16> for base_probe::T"];
+    const original = (head: string) => `impl ${head} { fn f(&self) -> u64 { 99 } }\n`;
+    const proven = (head: string, attribute = "") => `verus! {\n${attribute}impl ${head} { fn f(&self) -> (r: u64) { 1 } }\n}\n`;
+
+    // The impl of the issue: the source's own is the one Verus doesn't verify.
+    await unverified(lib(`#[place_macros::also(Tag<u16> for T)]\n${original("Tag<u8> for T")}`), [u8, u16], "another argument");
+    const reasoned = await account(lib(`// TRUSTED: a u16.\nverus! { impl Pick for i8 { type X = u8; } }\n// TRUSTED(Tag<u8>): the probe says so.\n// TRUSTED(Tag<u16>): Verus checks it, and nothing places it.\n#[place_macros::also(Tag<u16> for T)]\n${original("Tag<u8> for T")}`));
+    assert.deepEqual(reasoned.filter(line => /^(?:MISSING|STRAY).*Tag</.test(line)), [], reasoned.join("\n"));
+    // The source's is verified, and so is the macro's: the arguments decide that the source's is, and only the macro's needs a reason.
+    await unverified(lib(proven("Tag<u8> for T", "#[place_macros::also(Tag<u16> for T)]\n")), [u16], "two verified impls in one place");
+    await unverified(lib(proven("Tag<u8> for T", "#[place_macros::same]\n")), [], "a macro that changes nothing");
+
+    await unverified(lib(`#[place_macros::also(Tag<u8> for U)]\n${original("Tag<u8> for T")}`), [u8, "base_probe::Tag<u8> for base_probe::U"], "another type");
+    await unverified(lib(`#[place_macros::also(crate::other::Tag<u8> for T)]\n${original("Tag<u8> for T")}`), [u8, "base_probe::other::Tag<u8> for base_probe::T"], "a trait of the same name");
+    await unverified(lib(`place_macros::also_call! { Tag<u16> for T; ${original("Tag<u8> for T")} }\n`), [u8, u16], "a macro call");
+    await unverified(lib(`#[place_macros::trade(Tag<u16> for T)]\n${original("Tag<u8> for T")}`), [u8], "the verified one has the source's attributes");
+    await unverified(lib(`#[place_macros::instead(Tag<u16> for T)]\n${original("Tag<u8> for T")}`), [], "the source's is gone");
+
+    // Around the impls: each stands where the next is written.
+    const within = (attribute: string) => `verus! {\n${attribute}pub mod held {\n    use super::*;\n    #[verifier::external]\n    impl Tag<u8> for T { fn f(&self) -> u64 { 99 } }\n    impl Tag<u16> for T { fn f(&self) -> (r: u64) { 1 } }\n}\n}\n`;
+    await unverified(lib(within("#[place_macros::shift]\n")), [u8, u16], "a macro on the module around them");
+    await unverified(lib(within("#[place_macros::same]\n")), [u8], "one that changes nothing");
+
+    // Neither head says which type its argument is, though Verus's log does.
+    const picked = (type: string) => `Tag<<${type} as Pick>::X> for T`;
+    const lines = await account(lib(`#[place_macros::also(${picked("u8")})]\n${original(picked("u32"))}`));
+    assert.equal(lines.filter(line => /^MISSING {4}trait impl Tag</.test(line)).length, 2, lines.join("\n"));
+    // There, two impls the source writes are each other's only when a macro was given one's tokens, however it is reached.
+    const pair = (before: string, after = "") => lib(`macro_rules! through { ($($held:tt)*) => { #[place_macros::shift] $($held)* } }\n${before}pub mod held {\n    use super::*;\n    impl ${picked("u32")} { fn f(&self) -> u64 { 99 } }\n    ::vstd::prelude::verus! { impl ${picked("u8")} { fn f(&self) -> (r: u64) { 1 } } }\n}\n${after}`);
+    for (const [files, count] of [[pair(""), 1], [pair("#[cfg_attr(all(), place_macros::same)]\n"), 2], [pair("through! {\n", "}\n"), 2]] as const) {
+        const said = await account(files);
+        assert.equal(said.filter(line => /^MISSING {4}trait impl Tag</.test(line)).length, count, said.join("\n"));
+    }
+    // One macro_rules! writes both, so both stand at one place: what Verus's log says of the one it verified tells which it is, or can't.
+    const calls = (bytes: string, array: string) => lib(`pub type Bytes = Vec<u8>;\nverus! { pub const SIZE: usize = 4; }\nmacro_rules! plain { ($($held:tt)*) => { $($held)* } }\nmacro_rules! from { ($t:ty, $($by:tt)*) => { $($by)* { impl Tag<$t> for T { fn f(&self) -> u64 { 1 } } } } }\nfrom!(Bytes, ${bytes}!);\npub mod keys { use super::*; from!([u8; SIZE], ${array}!); }\n`);
+    const either = calls("plain", "verus")["lib.rs"].replace("from!(Bytes,", "from!(<u8 as Pick>::X,");
+    for (const [files, count] of [[calls("verus", "verus"), 0], [calls("verus", "plain"), 1], [calls("plain", "verus"), 1], [lib(either), 2]] as const) {
+        const said = await account(files);
+        assert.equal(said.filter(line => /^MISSING {4}trait impl Tag</.test(line)).length, count, said.join("\n"));
+    }
+
+    // An alias is the type it stands for, so what a macro was handed whole is still told from another in its place.
+    const spec = "pub type Bytes = Vec<u8>;\npub type Key = ([u8; 4], Option<Bytes>);\nverus! { pub trait Sp<K> { spec fn s(&self) -> int; } pub trait Bare<K> {} }\npub mod twins { use vstd::prelude::*; verus! { pub trait Bare<K> { spec fn s(&self) -> bool; } } }\nmacro_rules! whole { ($($i:tt)*) => { verus! { $($i)* } } }\n";
+    const ours = async (text: string, count: number) => {
+        const said = await account(lib(`${spec}${text}`));
+        assert.equal(said.filter(line => /^MISSING {4}trait impl (?:Sp|Bare)</.test(line)).length, count, said.join("\n"));
+        assert.doesNotMatch(said.join("\n"), /^(?:UNEXPANDED|NOT VERIFIED|UNREAD)/m);
+    };
+    await ours("whole! { impl Sp<Bytes> for U { open spec fn s(&self) -> int { 1 } } impl Sp<Key> for U { open spec fn s(&self) -> int { 2 } } }\n", 0);
+    await ours("#[place_macros::ghost(twins::Bare<Bytes> for U)]\nimpl Bare<Bytes> for U {}\n", 1);
+
+    // A type in a function's body, or in a binary's crate, prints as one of another module or of the library does.
+    const missing = async (files: Record<string, string>, count: number) => {
+        const said = await account(files);
+        assert.equal(said.filter(line => /^MISSING {4}trait impl (?:base_probe::)?Tag</.test(line)).length, count, said.join("\n"));
+        assert.doesNotMatch(said.join("\n"), /^(?:UNEXPANDED|NOT VERIFIED|UNREAD)/m);
+    };
+    const alike = "pub mod g { use vstd::prelude::*; verus! { pub struct L; } }\nverus! { impl Pick for i8 { type X = crate::g::L; } }\n";
+    await missing(lib(`${alike}pub fn g() {\n    struct L;\n    #[place_macros::also(${picked("i8")})]\n    impl Tag<L> for T { fn f(&self) -> u64 { 99 } }\n}\n`), 2);
+    await missing(lib(`${alike}pub fn g() {\n    verus! { struct L; #[place_macros::same] impl Tag<L> for T { fn f(&self) -> (r: u64) { 1 } } }\n}\n`), 0);
+    const crates = (own: string) => ({ "lib.rs": "verus! { pub struct S; pub type Theirs = S; }\n", "main.rs": `use vstd::prelude::*;\nuse base_probe::Tag;\nverus! { pub struct S; pub struct M; pub fn two() -> (r: u64) ensures r == 2 { 2 } }\n${own}\nfn main() {}\n` });
+    await missing(crates("#[place_macros::also(Tag<base_probe::Theirs> for M)]\nimpl Tag<S> for M { fn f(&self) -> u64 { 99 } }"), 2);
+    await missing(crates("verus! { #[place_macros::same] impl Tag<S> for M { fn f(&self) -> (r: u64) { 1 } } }"), 0);
+
+    const settled = await account(lib(`${proven(picked("u8"), "#[place_macros::same]\n")}${proven(picked("u32"))}${original("Tag<u8> for U")}`));
+    assert.deepEqual(settled.filter(line => /^MISSING {4}trait impl Tag</.test(line)).map(line => /Tag<\S+ for \S+(?=,)/.exec(line)?.[0]), ["Tag<u8> for base_probe::U"], settled.join("\n"));
+
+    // One the verifier alone compiles, with nothing that runs: no item of the build shows it, and no other impl asks for names.
+    const twin = (text: string) => lib(`use vstd::prelude::*;\nverus! { pub struct T; pub fn one() -> (r: u64) ensures r == 1 { 1 } }\npub mod other { use vstd::prelude::*; verus! { pub trait Unpin { spec fn s(&self) -> bool; } } }\n${text}`);
+    const ghost = await account(twin("#[place_macros::ghost(other::Unpin for T)]\nimpl Unpin for T {}\n"));
+    assert.match(ghost.join("\n"), /^MISSING {4}trait impl Unpin for base_probe::T, a trait rustc uses on its own/m);
+    // Where another item ends is where the next one starts.
+    const next = await account(twin("#[place_macros::ghost_next(other::Unpin for T)]\npub struct Z;impl Unpin for T {}\n"));
+    assert.match(next.join("\n"), /^MISSING {4}trait impl Unpin for base_probe::T, a trait rustc uses on its own/m);
+    const after = await account(twin("verus! {\n#[place_macros::same]\npub struct Z;impl other::Unpin for T { open spec fn s(&self) -> bool { true } }\n}\n"));
+    assert.equal(after.at(-1), justifiedLine, after.join("\n"));
+    const own = await account(twin("verus! {\n#[place_macros::same]\nimpl other::Unpin for T { open spec fn s(&self) -> bool { true } }\n}\n"));
+    assert.equal(own.at(-1), justifiedLine, own.join("\n"));
+});
+
+test("real Verus: verified impls of every kind stay verified beside an unverified one and macros used elsewhere, and in a file or under a path that a binary shares with its library, whose own impl never stands for the binary's", { skip: realVerus, timeout: 1_800_000 }, async t => {
+    await ownTargetDir(t, "verus-same-place-ordinary");
+    useRealVerus(t);
+    const { unverified } = await placeProbe(t);
+    const one = "{ fn f(&self) -> (r: u64) { 1 } }";
+    const ordinary = [
+        "verus! {",
+        "pub struct G<A, B> { pub a: A, pub b: B }", "pub struct C<const N: usize>;", "pub struct R<'a> { pub r: &'a u8 }", "pub type Short = U;", "pub type Long = G<u8, bool>;",
+        ...["Tag<u8> for T", "Tag<Short> for T", "Tag<Long> for T", "Tag<&u8> for T", "Tag<Vec<u8>> for T", "Tag<Box<u8>> for T", "Tag<(u8, i32)> for T", "Tag<[u8; 3]> for T", "Tag<C<{ 1 + 1 }>> for T", "Tag<Self> for T", "Tag<<u8 as Pick>::X> for T", "Tag<Ghost<u8>> for T", "Tag<u8> for (u8, U)", "other::Tag<u8> for T"].map(head => `impl ${head} ${one}`),
+        `impl<'a> Tag<&'a u8> for R<'a> ${one}`, `impl<A: Pick, const N: usize> Tag<A::X> for G<A, C<N>> ${one}`, `impl<A> Tag<G<A, u8>> for Vec<A> ${one}`, `impl<const N: usize> Tag<[u8; N]> for C<N> ${one}`,
+        "}",
+        `macro_rules! tagged { ($t:ty) => { verus! { impl Tag<$t> for U ${one} } } }`, "tagged!(u8);", "tagged!(Vec<u8>);", "tagged!(<u8 as Pick>::X);",
+        "#[place_macros::same]", "pub fn elsewhere() {}", "#[place_macros::same]", "pub mod apart { use super::*; verus! { impl Tag<i8> for T { fn f(&self) -> (r: u64) { 1 } } } }",
+        "impl Tag<i64> for T { fn f(&self) -> u64 { 99 } }", "",
+    ].join("\n");
+    await unverified({ "lib.rs": ordinary }, ["base_probe::Tag<i64> for base_probe::T"], "ordinary impls");
+
+    // One name for the package's two crates, so one path for an impl of each: at the crates' roots, and of a file in both.
+    const shared = (attribute: string, text: string) => `use vstd::prelude::*;\nverus! { pub struct S; pub trait Sh { fn g(&self) -> (r: u64) ensures r < 10; } }\n${attribute}${text}\n`;
+    const checked = "verus! { impl Sh for S { fn g(&self) -> (r: u64) { 1 } } impl View for S { type V = u8; open spec fn view(&self) -> u8 { 1 } } }";
+    const main = "use vstd::prelude::*;\nuse base_probe::Tag;\npub mod shared;\nverus! {\npub struct M;\nimpl Tag<u8> for M { fn f(&self) -> (r: u64) { 2 } }\npub fn two() -> (r: u64) ensures r < 10 { use base_probe::shared::Sh; base_probe::T.f(); base_probe::shared::S.g() }\n}\nfn main() {}\n";
+    const both = (text: string) => ({ "lib.rs": `pub mod shared;\nverus! { impl Tag<u8> for T ${one} }\n`, "main.rs": main, "shared.rs": text });
+    await unverified(both(shared("", checked)), [], "a file of both crates, verified in both");
+    await unverified(both(shared("#[place_macros::verified_in_library]\n", "impl Sh for S { fn g(&self) -> u64 { 1 } }")), ["base_probe::shared::Sh for base_probe::shared::S in base_probe --bin base_probe"], "verified in the library alone");
 });
 
 test("real Verus: a trust list must name the trust only the sources show, a linking attribute, a build script, a build-only module or attribute and an external_trait_specification, as the account without a list asks for a comment on each; a hand-written #[automatically_derived] no list approves", { skip: realVerus, timeout: 1_800_000 }, async t => {
